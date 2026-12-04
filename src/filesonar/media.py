@@ -26,6 +26,8 @@ import math
 import os
 import shutil
 import subprocess
+import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -186,6 +188,18 @@ class Transcript:
     parts: list[tuple[float, str]]  # (start in seconds, text)
 
 
+def give_back_memory() -> None:
+    """Return freed memory to the system. glibc keeps freed blocks for reuse, so
+    without this a dropped model would still count against the process."""
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            pass
+
+
 class Transcriber(Protocol):
     name: str
 
@@ -204,6 +218,7 @@ class WhisperTranscriber:
         self.threads = threads or max(1, (os.cpu_count() or 2) // 2)
         self._model = None
         self._available: bool | None = None
+        self.last_used = 0.0
 
     @staticmethod
     def installed() -> bool:
@@ -233,7 +248,16 @@ class WhisperTranscriber:
             raise MediaError(f"could not download the speech model {self.model_name!r}")
         self._available = True
 
+    def unload_if_idle(self, idle_seconds: float) -> bool:
+        """Drop the model if it has not been used for ``idle_seconds``; the next
+        recording loads it again (about a second). True if it was dropped."""
+        if self._model is None or time.monotonic() - self.last_used < idle_seconds:
+            return False
+        self._model = None
+        return True
+
     def _load(self, download: bool):
+        self.last_used = time.monotonic()
         if self._model is not None:
             return self._model
         os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
@@ -265,6 +289,7 @@ class WhisperTranscriber:
         )
         if info.language_probability < _MIN_LANGUAGE_PROBABILITY:
             return Transcript(None, [])
+        self.last_used = time.monotonic()
         parts = [
             (seg.start, seg.text.strip())
             for seg in segments
@@ -272,6 +297,7 @@ class WhisperTranscriber:
             and seg.no_speech_prob < _MAX_NO_SPEECH
             and seg.avg_logprob > _MIN_AVG_LOGPROB
         ]
+        self.last_used = time.monotonic()
         return Transcript(info.language if parts else None, parts)
 
 
@@ -344,6 +370,7 @@ class SoundTagger:
         self._labels: list[str] = []
         self._filters = None
         self._available: bool | None = None
+        self.last_used = 0.0
 
     @staticmethod
     def installed() -> bool:
@@ -400,7 +427,16 @@ class SoundTagger:
             part.replace(target)
         self._available = None
 
+    def unload_if_idle(self, idle_seconds: float) -> bool:
+        """Drop the model if it has not been used for ``idle_seconds``; the next
+        recording loads it again. True if it was dropped."""
+        if self._session is None or time.monotonic() - self.last_used < idle_seconds:
+            return False
+        self._session = None
+        return True
+
     def _load(self):
+        self.last_used = time.monotonic()
         if self._session is not None:
             return self._session
         try:
@@ -412,6 +448,10 @@ class SoundTagger:
             opts = ort.SessionOptions()
             opts.intra_op_num_threads = self.threads
             opts.log_severity_level = 3
+            # The default memory arena grows to ~1.6 GB on the first recording and never
+            # gives it back, which the long-running watcher then holds for good. Without
+            # it, memory returns after each recording; tagging is only ~10% slower.
+            opts.enable_cpu_mem_arena = False
             self._session = ort.InferenceSession(
                 str(self.dir / "model_int8.onnx"), opts, providers=["CPUExecutionProvider"]
             )
@@ -440,6 +480,7 @@ class SoundTagger:
             fb = np.pad(fb, ((0, _AST_FRAMES - len(fb)), (0, 0)))
             batch.append((fb - _AST_MEAN) / (_AST_STD * 2))
         logits = session.run(None, {"input_values": np.stack(batch).astype(np.float32)})[0]
+        self.last_used = time.monotonic()
         scores = (1.0 / (1.0 + np.exp(-logits))).max(axis=0)
         order = [int(i) for i in np.argsort(-scores)]
         names = [self._labels[i] for i in order if scores[i] >= _SOUND_MIN_SCORE]

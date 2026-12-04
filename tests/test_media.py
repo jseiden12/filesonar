@@ -380,6 +380,52 @@ def test_whisper_never_downloads_while_indexing(monkeypatch, tmp_path):
     assert seen["local_files_only"] is True and seen["download_root"] == str(tmp_path)
 
 
+def test_idle_speech_model_is_freed_and_comes_back_when_needed(monkeypatch, tmp_path):
+    loads = []
+
+    class Fake:
+        def __init__(self, *a, **kw):
+            loads.append(kw)
+
+        def transcribe(self, samples, **kw):
+            return iter([_Seg(0, "hello")]), _Info()
+
+    import sys
+    import types
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=Fake))
+    clock = [1000.0]
+    monkeypatch.setattr(media.time, "monotonic", lambda: clock[0])
+    t = media.WhisperTranscriber("base", tmp_path)
+    samples = __import__("numpy").zeros(media.SAMPLE_RATE * 5, dtype="float32")
+    assert t.transcribe(samples).parts == [(0, "hello")] and len(loads) == 1
+
+    clock[0] += 60
+    assert t.unload_if_idle(300) is False  # used a minute ago: kept
+    clock[0] += 300
+    assert t.unload_if_idle(300) is True and t._model is None
+    assert t.unload_if_idle(300) is False  # nothing left to free
+
+    assert t.transcribe(samples).parts == [(0, "hello")] and len(loads) == 2
+
+
+def test_indexer_frees_idle_models_but_keeps_them_available(cfg, db, embedder):
+    class Model:
+        name = "fake"
+
+        def __init__(self):
+            self.loaded = True
+
+        def unload_if_idle(self, idle_seconds):
+            was, self.loaded = self.loaded, False
+            return was
+
+    indexer = Indexer(cfg, db, embedder, transcriber=Model(), tagger=Model())
+    indexer.unload_idle_models(300)
+    assert not indexer.transcriber.loaded and not indexer.tagger.loaded
+    indexer.unload_idle_models(300)  # already free: nothing to do
+
+
 # -- Google Drive ----------------------------------------------------------------------------
 
 

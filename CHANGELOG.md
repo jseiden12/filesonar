@@ -12,6 +12,9 @@ All notable changes are listed here. The format follows
 
 ### Fixed
 
+- `filesonar watch` no longer holds about 2 GB of memory while idle. The speech and
+  sound models no longer keep onnxruntime's memory arena, and they are unloaded after
+  5 minutes without use and loaded again when the next audio or video file comes in.
 - Google Drive sync no longer counts a file as moved when only its modified date
   changes and its content and folder are the same; it is reported as unchanged.
 

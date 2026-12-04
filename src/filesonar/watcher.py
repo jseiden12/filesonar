@@ -55,10 +55,12 @@ def watch(
     stop: threading.Event | None = None,
     drive: DriveIndexer | None = None,
     drive_poll_minutes: float = 5.0,
+    model_idle_minutes: float = 5.0,
 ) -> None:
     """Run until ``stop`` is set (or forever). Changes are batched after a quiet period
     so that copying a folder of 500 photos results in one pass, not 500. With ``drive``,
-    Google Drive is asked for changes every ``drive_poll_minutes``."""
+    Google Drive is asked for changes every ``drive_poll_minutes``. The speech and sound
+    models are freed after ``model_idle_minutes`` without a recording to read."""
     stop = stop or threading.Event()
     collector = _Collector()
     observer = Observer()
@@ -88,6 +90,9 @@ def watch(
             if drive is not None and time.monotonic() >= next_drive:
                 _sync_drive(drive, full=False)
                 next_drive = time.monotonic() + drive_poll_minutes * 60
+            indexer.unload_idle_models(model_idle_minutes * 60)
+            if drive is not None:
+                drive.local.unload_idle_models(model_idle_minutes * 60)
     finally:
         observer.stop()
         observer.join(timeout=5)

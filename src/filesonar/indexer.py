@@ -124,6 +124,18 @@ class Indexer:
         self.progress = progress or (lambda _msg: None)
         self._vector_ready = False
 
+    def unload_idle_models(self, idle_seconds: float) -> None:
+        """Free the speech and sound models if no recording needed them for
+        ``idle_seconds``. They load again by themselves when the next one arrives."""
+        dropped = [
+            m.name
+            for m in (self.transcriber, self.tagger)
+            if m is not None and hasattr(m, "unload_if_idle") and m.unload_if_idle(idle_seconds)
+        ]
+        if dropped:
+            media.give_back_memory()
+            log.info("unloaded idle model(s): %s", ", ".join(dropped))
+
     # -- eligibility -----------------------------------------------------
 
     def eligible(self, path: Path) -> bool:
